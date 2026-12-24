@@ -2,6 +2,20 @@
 https://github.com/wyx2685/v2board
 
 # XrayR
+
+### 兼容版构建
+
+本分支保留 Xray-core 26.3.27 的 REALITY 握手。请在仓库根目录用 Go 1.26 和 Git 执行以下命令。直接执行 `go build` 会漏掉内核补丁。
+
+```sh
+sh scripts/go-compat.sh build -trimpath -o XrayR .
+./XrayR version
+```
+
+v0.9.12 沿用现有节点和订阅格式。新增的 `SniffingRouteOnly` 和 `EnableSplice` 默认关闭，原配置无需修改。详见[热更新与可选功能](patches/README.md#热更新与可选功能)。
+
+版本输出应包含 `Xray-core 26.3.27 (compat)`。发布工作流和 Dockerfile 使用同一构建脚本。上游补丁出处、测试命令和面板升级顺序见 [兼容版说明](patches/README.md)。
+
 [![](https://img.shields.io/badge/TgChat-@UnOfficialV2board讨论-blue.svg)](https://t.me/unofficialV2board)
 [![](https://img.shields.io/badge/TgChat-@XrayR讨论-blue.svg)](https://t.me/XrayR_project)
 [![](https://img.shields.io/badge/Channel-@XrayR通知-blue.svg)](https://t.me/XrayR_channel)

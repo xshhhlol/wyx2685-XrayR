@@ -9,12 +9,8 @@ type serverConfig struct {
 	v2ray
 	trojan
 
-	ServerPort int `json:"server_port"`
-	BaseConfig struct {
-		PushInterval int `json:"push_interval"`
-		PullInterval int `json:"pull_interval"`
-	} `json:"base_config"`
-	Routes []route `json:"routes"`
+	ServerPort int     `json:"server_port"`
+	Routes     []route `json:"routes"`
 }
 
 type shadowsocks struct {
@@ -40,7 +36,7 @@ type v2ray struct {
 	TlsSettings struct {
 		ServerPort string `json:"server_port"`
 		Dest       string `json:"dest"`
-		Xver       uint64 `json:"xver,string"`
+		Xver       string `json:"xver"`
 		Sni        string `json:"server_name"`
 		PrivateKey string `json:"private_key"`
 		ShortId    string `json:"short_id"`

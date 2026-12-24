@@ -9,6 +9,8 @@ on:
       - "**/*.go"
       - "go.mod"
       - "go.sum"
+      - "scripts/go-compat.sh"
+      - "patches/*.patch"
       - ".github/workflows/*.yml"
   pull_request:
     types: [ opened, synchronize, reopened ]
@@ -16,6 +18,8 @@ on:
       - "**/*.go"
       - "go.mod"
       - "go.sum"
+      - "scripts/go-compat.sh"
+      - "patches/*.patch"
       - ".github/workflows/*.yml"
   release:
     types: [ published ]
@@ -123,12 +127,12 @@ jobs:
       - name: Build XrayR
         run: |
           mkdir -p build_assets
-          go build -v -o build_assets/XrayR -trimpath -ldflags "-s -w -buildid="
+          sh scripts/go-compat.sh build -v -o build_assets/XrayR -trimpath -ldflags "-s -w -buildid="
 
       - name: Build Mips softfloat XrayR
         if: matrix.goarch == 'mips' || matrix.goarch == 'mipsle'
         run: |
-          GOMIPS=softfloat go build -v -o build_assets/XrayR_softfloat -trimpath -ldflags "-s -w -buildid="
+          GOMIPS=softfloat sh scripts/go-compat.sh build -v -o build_assets/XrayR_softfloat -trimpath -ldflags "-s -w -buildid="
       - name: Rename Windows XrayR
         if: matrix.goos == 'windows'
         run: |
@@ -144,6 +148,8 @@ jobs:
           command: |
             cp ${GITHUB_WORKSPACE}/README.md ./build_assets/README.md
             cp ${GITHUB_WORKSPACE}/LICENSE ./build_assets/LICENSE
+            mkdir -p ./build_assets/patches
+            cp patches/README.md patches/xray-core-26.3.27.patch ./build_assets/patches/
             cp ${GITHUB_WORKSPACE}/release/config/dns.json ./build_assets/dns.json
             cp ${GITHUB_WORKSPACE}/release/config/route.json ./build_assets/route.json
             cp ${GITHUB_WORKSPACE}/release/config/custom_outbound.json ./build_assets/custom_outbound.json

@@ -119,6 +119,12 @@ type DetectRule struct {
 type DetectResult struct {
 	UID    int
 	RuleID int
+	// The visit endpoint needs one record per rejection. Other panel
+	// adapters continue to serialize just the original UID and RuleID.
+	Destination string `json:"-"`
+	Source      string `json:"-"`
+	Hit         string `json:"-"`
+	Time        int64  `json:"-"`
 }
 
 type REALITYConfig struct {

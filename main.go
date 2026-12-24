@@ -1,3 +1,6 @@
+// Keep standard TCP as the listener default. Explicit socket settings still win.
+//go:debug multipathtcp=0
+
 package main
 
 import (

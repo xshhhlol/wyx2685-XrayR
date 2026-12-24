@@ -41,6 +41,7 @@ func InboundBuilder(config *Config, nodeInfo *api.NodeInfo, tag string) (*core.I
 	// SniffingConfig
 	sniffingConfig := &conf.SniffingConfig{
 		Enabled:      true,
+		RouteOnly:    config.SniffingRouteOnly,
 		DestOverride: &conf.StringList{"http", "tls", "quic", "fakedns"},
 	}
 	if config.DisableSniffing {
@@ -196,9 +197,13 @@ func InboundBuilder(config *Config, nodeInfo *api.NodeInfo, tag string) (*core.I
 			streamSetting.Security = "reality"
 
 			r := nodeInfo.REALITYConfig
+			dest, err := json.Marshal(r.Dest)
+			if err != nil {
+				return nil, err
+			}
 			streamSetting.REALITYSettings = &conf.REALITYConfig{
-				Show:         config.REALITYConfigs.Show,
-				Dest:         []byte(`"` + r.Dest + `"`),
+				Show:         config.REALITYConfigs != nil && config.REALITYConfigs.Show,
+				Dest:         dest,
 				Xver:         r.ProxyProtocolVer,
 				ServerNames:  r.ServerNames,
 				PrivateKey:   r.PrivateKey,
@@ -215,9 +220,11 @@ func InboundBuilder(config *Config, nodeInfo *api.NodeInfo, tag string) (*core.I
 			return nil, fmt.Errorf("marshal dest %s config fialed: %s", dest, err)
 		}
 		streamSetting.Security = "reality"
+		shortIDs := append([]string(nil), config.REALITYConfigs.ShortIds...)
 		var private_key string
 		if nodeInfo.REALITYConfig != nil {
 			private_key = nodeInfo.REALITYConfig.PrivateKey
+			shortIDs = append(shortIDs, nodeInfo.REALITYConfig.ShortIds...)
 		} else {
 			private_key = config.REALITYConfigs.PrivateKey
 		}
@@ -230,10 +237,13 @@ func InboundBuilder(config *Config, nodeInfo *api.NodeInfo, tag string) (*core.I
 			MinClientVer: config.REALITYConfigs.MinClientVer,
 			MaxClientVer: config.REALITYConfigs.MaxClientVer,
 			MaxTimeDiff:  config.REALITYConfigs.MaxTimeDiff,
-			ShortIds:     append(config.REALITYConfigs.ShortIds, nodeInfo.REALITYConfig.ShortIds...),
+			ShortIds:     shortIDs,
 		}
 	}
 
+	if !isREALITY && nodeInfo.EnableTLS && config.CertConfig == nil {
+		return nil, fmt.Errorf("missing TLS certificate config")
+	}
 	if !isREALITY && nodeInfo.EnableTLS && config.CertConfig.CertMode != "none" {
 		streamSetting.Security = "tls"
 		certFile, keyFile, err := getCertFile(config.CertConfig)
@@ -256,6 +266,17 @@ func InboundBuilder(config *Config, nodeInfo *api.NodeInfo, tag string) (*core.I
 	}
 	inboundDetourConfig.StreamSetting = streamSetting
 
+	// The pinned core includes invalid key material in its error messages.
+	if r := streamSetting.REALITYSettings; r != nil {
+		if key, err := base64.RawURLEncoding.DecodeString(r.PrivateKey); err != nil || len(key) != 32 {
+			return nil, fmt.Errorf("invalid REALITY private key")
+		}
+		for i, id := range r.ShortIds {
+			if _, err := hex.DecodeString(id); err != nil || len(id) > 16 {
+				return nil, fmt.Errorf("invalid REALITY short ID at index %d", i)
+			}
+		}
+	}
 	return inboundDetourConfig.Build()
 }
 

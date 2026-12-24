@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eko/gocache/lib/v4/cache"
@@ -23,25 +24,39 @@ import (
 
 type UserInfo struct {
 	UID         int
-	SpeedLimit  uint64
+	policy      *speedPolicy
 	DeviceLimit int
 }
 
+type device struct {
+	uid int
+	ip  string
+}
+
 type InboundInfo struct {
+	sessions       connections
+	splice         bool
 	Tag            string
 	NodeSpeedLimit uint64
 	UserInfo       *sync.Map // Key: Email value: UserInfo
-	BucketHub      *sync.Map // key: Email, value: *rate.Limiter
-	UserOnlineIP   *sync.Map // Key: Email, value: {Key: IP, value: UID}
+	onlineMu       sync.Mutex
+	online         map[device]struct{}
+	previous       map[device]struct{}
 	GlobalLimit    struct {
 		config         *GlobalDeviceLimitConfig
 		globalOnlineIP *marshaler.Marshaler
 	}
-	AliveList     map[int]int // Key: Uid, value: alive_ip
-	OldUserOnline *sync.Map   // Key: Ip, value: Uid
+	aliveList atomic.Value // immutable map[int]int, UID to active IP count
+
+}
+
+// SetAliveList publishes a new read-only snapshot to connection handlers.
+func (i *InboundInfo) SetAliveList(alive map[int]int) {
+	i.aliveList.Store(alive)
 }
 
 type Limiter struct {
+	held        sync.Map
 	InboundInfo *sync.Map // Key: Tag, Value: *InboundInfo
 }
 
@@ -52,12 +67,16 @@ func New() *Limiter {
 }
 
 func (l *Limiter) AddInboundLimiter(tag string, nodeSpeedLimit uint64, userList *[]api.UserInfo, globalLimit *GlobalDeviceLimitConfig) error {
+	return l.AddInboundWithSplice(tag, nodeSpeedLimit, userList, globalLimit, false)
+}
+
+func (l *Limiter) AddInboundWithSplice(tag string, nodeSpeedLimit uint64, userList *[]api.UserInfo, globalLimit *GlobalDeviceLimitConfig, enable bool) error {
 	inboundInfo := &InboundInfo{
 		Tag:            tag,
 		NodeSpeedLimit: nodeSpeedLimit,
-		BucketHub:      new(sync.Map),
-		UserOnlineIP:   new(sync.Map),
-		OldUserOnline:  new(sync.Map),
+		splice:         enable && nodeSpeedLimit == 0,
+
+		online: make(map[device]struct{}),
 	}
 
 	if globalLimit != nil && globalLimit.Enable {
@@ -85,157 +104,131 @@ func (l *Limiter) AddInboundLimiter(tag string, nodeSpeedLimit uint64, userList 
 		inboundInfo.GlobalLimit.globalOnlineIP = marshaler.New(cacheManager)
 	}
 
-	userMap := new(sync.Map)
-	for _, u := range *userList {
-		userMap.Store(fmt.Sprintf("%s|%s|%d", tag, u.Email, u.UID), UserInfo{
-			UID:         u.UID,
-			SpeedLimit:  u.SpeedLimit,
-			DeviceLimit: u.DeviceLimit,
-		})
-	}
-	inboundInfo.UserInfo = userMap
-	l.InboundInfo.Store(tag, inboundInfo) // Replace the old inbound info
+	inboundInfo.UserInfo = new(sync.Map)
+	inboundInfo.updateUsers(*userList)
+	l.InboundInfo.Store(tag, inboundInfo)
 	return nil
 }
 
-func (l *Limiter) UpdateInboundLimiter(tag string, updatedUserList *[]api.UserInfo) error {
-	if value, ok := l.InboundInfo.Load(tag); ok {
-		inboundInfo := value.(*InboundInfo)
-		// Update User info
-		for _, u := range *updatedUserList {
-			inboundInfo.UserInfo.Store(fmt.Sprintf("%s|%s|%d", tag, u.Email, u.UID), UserInfo{
-				UID:         u.UID,
-				SpeedLimit:  u.SpeedLimit,
-				DeviceLimit: u.DeviceLimit,
-			})
-			// Update old limiter bucket
-			limit := determineRate(inboundInfo.NodeSpeedLimit, u.SpeedLimit)
-			if limit > 0 {
-				if bucket, ok := inboundInfo.BucketHub.Load(fmt.Sprintf("%s|%s|%d", tag, u.Email, u.UID)); ok {
-					limiter := bucket.(*rate.Limiter)
-					limiter.SetLimit(rate.Limit(limit))
-					limiter.SetBurst(int(limit))
-				}
-			} else {
-				inboundInfo.BucketHub.Delete(fmt.Sprintf("%s|%s|%d", tag, u.Email, u.UID))
-			}
+// A policy belongs to one user, not one connection or polling window.
+// Replacing its bucket updates existing links too, including unlimited links.
+type speedPolicy struct {
+	bucket atomic.Pointer[rate.Limiter]
+	splice bool
+}
+
+func (p *speedPolicy) AllowSplice() bool { return p.splice && p.bucket.Load() == nil }
+
+func (in *InboundInfo) updateUsers(users []api.UserInfo) {
+	for _, u := range users {
+		email := fmt.Sprintf("%s|%s|%d", in.Tag, u.Email, u.UID)
+		var policy *speedPolicy
+		if old, ok := in.UserInfo.Load(email); ok {
+			policy = old.(UserInfo).policy
+		} else {
+			policy = &speedPolicy{splice: in.splice}
 		}
-	} else {
+		limit := determineRate(in.NodeSpeedLimit, u.SpeedLimit)
+		if limit == 0 {
+			policy.bucket.Store(nil)
+		} else if b := policy.bucket.Load(); b == nil || b.Limit() != rate.Limit(limit) {
+			policy.bucket.Store(rate.NewLimiter(rate.Limit(limit), int(limit)))
+		}
+		in.UserInfo.Store(email, UserInfo{UID: u.UID, DeviceLimit: u.DeviceLimit, policy: policy})
+	}
+}
+func (l *Limiter) UpdateInboundLimiter(tag string, users *[]api.UserInfo) error {
+	v, ok := l.InboundInfo.Load(tag)
+	if !ok {
 		return fmt.Errorf("no such inbound in limiter: %s", tag)
 	}
+	v.(*InboundInfo).updateUsers(*users)
 	return nil
 }
 
 func (l *Limiter) DeleteInboundLimiter(tag string) error {
-	l.InboundInfo.Delete(tag)
+	if v, ok := l.InboundInfo.LoadAndDelete(tag); ok {
+		v.(*InboundInfo).sessions.revoke(nil, true)
+	}
 	return nil
 }
 
-func (l *Limiter) GetOnlineDevice(tag string) (*[]api.OnlineUser, error) {
-	var onlineUser []api.OnlineUser
+func (l *Limiter) RemoveUsers(tag string, emails []string) {
+	if v, ok := l.InboundInfo.Load(tag); ok {
+		in := v.(*InboundInfo)
+		for _, email := range emails {
+			in.UserInfo.Delete(email)
 
-	if value, ok := l.InboundInfo.Load(tag); ok {
-		inboundInfo := value.(*InboundInfo)
-		// Clear Speed Limiter bucket for users who are not online
-		inboundInfo.BucketHub.Range(func(key, value interface{}) bool {
-			email := key.(string)
-			if _, exists := inboundInfo.UserOnlineIP.Load(email); !exists {
-				inboundInfo.BucketHub.Delete(email)
-			}
-			return true
-		})
-		inboundInfo.UserOnlineIP.Range(func(key, value interface{}) bool {
-			email := key.(string)
-			ipMap := value.(*sync.Map)
-			ipMap.Range(func(key, value interface{}) bool {
-				uid := value.(int)
-				ip := key.(string)
-				inboundInfo.OldUserOnline.Store(ip, uid)
-				onlineUser = append(onlineUser, api.OnlineUser{UID: uid, IP: ip})
-				return true
-			})
-			inboundInfo.UserOnlineIP.Delete(email) // Reset online device
-			return true
-		})
-	} else {
-		return nil, fmt.Errorf("no such inbound in limiter: %s", tag)
+		}
+		in.sessions.revoke(emails, false)
 	}
-
-	return &onlineUser, nil
 }
 
-func (l *Limiter) GetUserBucket(tag string, email string, ip string, isSourceTCP bool) (limiter *rate.Limiter, SpeedLimit bool, Reject bool) {
-	if value, ok := l.InboundInfo.Load(tag); ok {
-		var (
-			userLimit        uint64 = 0
-			deviceLimit, uid int
-		)
+// Rotate a complete window, including an empty one. Readers cannot insert
+// into the detached map, and the previous window expires on the next poll.
+func (l *Limiter) GetOnlineDevice(tag string) (*[]api.OnlineUser, error) {
+	v, ok := l.InboundInfo.Load(tag)
+	if !ok {
+		return nil, fmt.Errorf("no such inbound in limiter: %s", tag)
+	}
+	in := v.(*InboundInfo)
+	in.onlineMu.Lock()
+	window := in.online
+	in.previous = window
+	in.online = make(map[device]struct{}, len(window))
 
-		inboundInfo := value.(*InboundInfo)
-		nodeLimit := inboundInfo.NodeSpeedLimit
+	in.onlineMu.Unlock()
+	out := make([]api.OnlineUser, 0, len(window))
+	for key := range window {
+		out = append(out, api.OnlineUser{UID: key.uid, IP: key.ip})
+	}
+	return &out, nil
+}
 
-		if v, ok := inboundInfo.UserInfo.Load(email); ok {
-			u := v.(UserInfo)
-			uid = u.UID
-			userLimit = u.SpeedLimit
-			deviceLimit = u.DeviceLimit
+func (in *InboundInfo) allowDevice(key device, limit int) bool {
+	in.onlineMu.Lock()
+	defer in.onlineMu.Unlock()
+	if _, ok := in.online[key]; ok {
+		return true
+	}
+	if limit > 0 {
+		alive, _ := in.aliveList.Load().(map[int]int)
+		if _, known := in.previous[key]; !known && alive[key.uid] >= limit {
+			return false
 		}
+	}
+	in.online[key] = struct{}{}
 
-		// Local device limit, only for TCP connection
-		if isSourceTCP {
-			ipMap := new(sync.Map)
-			ipMap.Store(ip, uid)
-			aliveIp := inboundInfo.AliveList[uid]
-			// If any device is online
-			if v, ok := inboundInfo.UserOnlineIP.LoadOrStore(email, ipMap); ok {
-				ipMap := v.(*sync.Map)
-				// If this is a new ip
-				if _, ok := ipMap.LoadOrStore(ip, uid); !ok {
-					if deviceLimit > 0 {
-						if deviceLimit <= aliveIp {
-							ipMap.Delete(ip)
-							return nil, false, true
-						}
-					}
-				}
-			} else if v, ok := inboundInfo.OldUserOnline.Load(ip); ok {
-				if v.(int) == uid {
-					inboundInfo.OldUserOnline.Delete(ip)
-				}
-			} else {
-				if deviceLimit > 0 {
-					if deviceLimit <= aliveIp {
-						inboundInfo.UserOnlineIP.Delete(email)
-						return nil, false, true
-					}
-				}
-			}
-		}
+	return true
+}
 
-		// GlobalLimit
-		if inboundInfo.GlobalLimit.config != nil && inboundInfo.GlobalLimit.config.Enable {
-			if reject := globalLimit(inboundInfo, email, uid, ip, deviceLimit); reject {
-				return nil, false, true
-			}
-		}
+// Hold prevents new links from bypassing policies during listener publication.
+func (l *Limiter) Hold(tag string) func() {
+	l.held.Store(tag, struct{}{})
+	return func() { l.held.Delete(tag) }
+}
 
-		// Speed limit
-		limit := determineRate(nodeLimit, userLimit) // Determine the speed limit rate
-		if limit > 0 {
-			limiter := rate.NewLimiter(rate.Limit(limit), int(limit)) // Byte/s
-			if v, ok := inboundInfo.BucketHub.LoadOrStore(email, limiter); ok {
-				bucket := v.(*rate.Limiter)
-				return bucket, true, false
-			} else {
-				return limiter, true, false
-			}
-		} else {
-			return nil, false, false
-		}
-	} else {
-		log.Error("Get Inbound Limiter information failed")
+func (l *Limiter) GetUserBucket(tag, email, ip string, isSourceTCP bool) (*speedPolicy, bool, bool) {
+	if _, pending := l.held.Load(tag); pending {
+		return nil, false, true
+	}
+	value, ok := l.InboundInfo.Load(tag)
+	if !ok {
 		return nil, false, false
 	}
+	info := value.(*InboundInfo)
+	raw, ok := info.UserInfo.Load(email)
+	if !ok {
+		return nil, false, false
+	}
+	u := raw.(UserInfo)
+	if isSourceTCP && !info.allowDevice(device{u.UID, ip}, u.DeviceLimit) {
+		return nil, false, true
+	}
+	if cfg := info.GlobalLimit.config; cfg != nil && cfg.Enable && globalLimit(info, email, u.UID, ip, u.DeviceLimit) {
+		return nil, false, true
+	}
+	return u.policy, true, false
 }
 
 // Global device limit

@@ -38,7 +38,7 @@ func NewSniffer(ctx context.Context) *Sniffer {
 			{func(c context.Context, b []byte) (SniffResult, error) { return http.SniffHTTP(b, ctx) }, false, net.Network_TCP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return tls.SniffTLS(b) }, false, net.Network_TCP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffBittorrent(b) }, false, net.Network_TCP},
-			{func(c context.Context, b []byte) (SniffResult, error) { return quic.SniffQUIC(b) }, false, net.Network_UDP},
+			{sniffQUIC, false, net.Network_UDP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUTP(b) }, false, net.Network_UDP},
 		},
 	}
@@ -55,8 +55,26 @@ func NewSniffer(ctx context.Context) *Sniffer {
 
 var errUnknownContent = newError("unknown content")
 
+func sniffQUIC(_ context.Context, b []byte) (result SniffResult, err error) {
+	// The pinned parser allocates two buffers before checking the long header.
+	if len(b) == 0 {
+		return nil, common.ErrNoClue
+	}
+	if b[0]&0xc0 != 0xc0 {
+		return nil, errUnknownContent
+	}
+	// Contain decoder panics on malformed input without hiding failures in
+	// other sniffers or the routing and accounting code.
+	defer func() {
+		if recover() != nil {
+			result, err = nil, errUnknownContent
+		}
+	}()
+	return quic.SniffQUIC(b)
+}
+
 func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network) (SniffResult, error) {
-	var pendingSniffer []protocolSnifferWithMetadata
+	pendingSniffer := s.sniffer[:0]
 	for _, si := range s.sniffer {
 		protocolSniffer := si.protocolSniffer
 		if si.metadataSniffer || si.network != network {
@@ -67,7 +85,7 @@ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network) 
 			pendingSniffer = append(pendingSniffer, si)
 			continue
 		} else if err == protocol.ErrProtoNeedMoreData { // Sniffer protocol matched, but need more data to complete sniffing
-			s.sniffer = []protocolSnifferWithMetadata{si}
+			s.sniffer = append(s.sniffer[:0], si)
 			return nil, err
 		}
 
@@ -85,7 +103,7 @@ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network) 
 }
 
 func (s *Sniffer) SniffMetadata(c context.Context) (SniffResult, error) {
-	var pendingSniffer []protocolSnifferWithMetadata
+	pendingSniffer := s.sniffer[:0]
 	for _, si := range s.sniffer {
 		s := si.protocolSniffer
 		if !si.metadataSniffer {

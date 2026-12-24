@@ -4,8 +4,9 @@ package mydispatcher
 
 import (
 	"context"
-	"fmt"
+
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routingSession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 
@@ -131,7 +133,7 @@ func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router rou
 	d.ohm = om
 	d.router = router
 	d.policy = pm
-	d.stats = sm
+	d.stats = linkStats{sm}
 	d.Limiter = limiter.New()
 	d.RuleManager = rule.New()
 	d.dns = dns
@@ -179,16 +181,16 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		// Speed Limit and Device Limit
 		bucket, ok, reject := d.Limiter.GetUserBucket(sessionInbound.Tag, user.Email, sessionInbound.Source.Address.IP().String(), sessionInbound.Source.Network == net.Network_TCP)
 		if reject {
-			errors.LogWarning(ctx, "Devices reach the limit: ", user.Email)
+			errors.LogDebug(ctx, "Device limit reached")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, newError("Devices reach the limit: ", user.Email)
+			return nil, nil, newError("device limit reached")
 		}
 		if ok {
-			inboundLink.Writer = d.Limiter.RateWriter(inboundLink.Writer, bucket)
-			outboundLink.Writer = d.Limiter.RateWriter(outboundLink.Writer, bucket)
+			inboundLink.Writer = d.Limiter.RateWriter(ctx, inboundLink.Writer, bucket)
+			outboundLink.Writer = d.Limiter.RateWriter(ctx, outboundLink.Writer, bucket)
 		}
 
 		p := d.policy.ForLevel(user.Level)
@@ -220,8 +222,11 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 func (d *DefaultDispatcher) wrapLink(ctx context.Context, link *transport.Link) (*transport.Link, error) {
 	sessionInbound := session.InboundFromContext(ctx)
 	var user *protocol.MemoryUser
+	var allow func() bool
+	var candidate bool
 	if sessionInbound != nil {
 		user = sessionInbound.User
+		candidate = runtime.GOOS == "linux" && sessionInbound.CanSpliceCopy == 2 && sessionInbound.Conn != nil && sessionInbound.Source.Network == net.Network_TCP
 		sessionInbound.CanSpliceCopy = 3
 	}
 
@@ -229,18 +234,33 @@ func (d *DefaultDispatcher) wrapLink(ctx context.Context, link *transport.Link) 
 		// Speed Limit and Device Limit
 		bucket, ok, reject := d.Limiter.GetUserBucket(sessionInbound.Tag, user.Email, sessionInbound.Source.Address.IP().String(), sessionInbound.Source.Network == net.Network_TCP)
 		if reject {
-			errors.LogWarning(ctx, "Devices reach the limit: ", user.Email)
+			errors.LogDebug(ctx, "Device limit reached")
 			common.Close(link.Writer)
 			common.Interrupt(link.Reader)
-			return nil, newError("Devices reach the limit: ", user.Email)
+			return nil, newError("device limit reached")
 		}
 		if ok {
-			link.Reader = d.Limiter.RateReader(link.Reader, bucket)
-			link.Writer = d.Limiter.RateWriter(link.Writer, bucket)
+			if candidate && bucket.AllowSplice() {
+				if account, ok := user.Account.(*vless.MemoryAccount); ok && account.Flow == vless.XRV {
+					allow = bucket.AllowSplice
+				}
+			}
+			link.Reader = d.Limiter.RateReader(ctx, link.Reader, bucket)
+			link.Writer = d.Limiter.RateWriter(ctx, link.Writer, bucket)
 		}
 	}
 
-	return dispatcher.WrapLink(ctx, d.policy, d.stats, link), nil
+	link = dispatcher.WrapLink(ctx, d.policy, d.stats, link)
+	// Leave mux, unmetered links and unpatched builds on the ordinary writer.
+	if allow != nil {
+		if _, metered := link.Writer.(*dispatcher.SizeStatWriter); metered {
+			if gate, ok := any(sessionInbound).(interface{ SetSplicePolicy(func() bool) }); ok {
+				gate.SetSplicePolicy(allow)
+				sessionInbound.CanSpliceCopy = 2
+			}
+		}
+	}
+	return link, nil
 }
 
 func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResult, request session.SniffingRequest, destination net.Destination) bool {
@@ -469,17 +489,11 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 
 	var handler outbound.Handler
 
-	// Check if domain and protocol hit the rule
-	sessionInbound := session.InboundFromContext(ctx)
-	// Whether the inbound connection contains a user
-	if sessionInbound.User != nil {
-		if d.RuleManager.Detect(sessionInbound.Tag, destination.String(), sessionInbound.User.Email) {
-			errors.LogError(ctx, fmt.Sprintf("User %s access %s reject by rule", sessionInbound.User.Email, destination.String()))
-			newError("destination is reject by rule")
-			common.Close(link.Writer)
-			common.Interrupt(link.Reader)
-			return
-		}
+	// The audit queue reports the rejection; avoid logging a UUID per request.
+	if d.RuleManager.DetectInbound(session.InboundFromContext(ctx), destination) {
+		common.Close(link.Writer)
+		common.Interrupt(link.Reader)
+		return
 	}
 
 	routingLink := routingSession.AsRoutingContext(ctx)
@@ -544,5 +558,14 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		log.Record(accessMessage)
 	}
 
+	ctx, release, allowed := d.Limiter.Track(ctx, session.InboundFromContext(ctx))
+	if !allowed {
+		common.Close(link.Writer)
+		common.Interrupt(link.Reader)
+		return
+	}
+	if release != nil {
+		defer release()
+	}
 	handler.Dispatch(ctx, link)
 }

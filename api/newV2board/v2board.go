@@ -2,9 +2,11 @@ package newV2board
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -24,37 +26,40 @@ import (
 
 // APIClient create an api client to the panel.
 type APIClient struct {
-	client        *resty.Client
-	APIHost       string
-	NodeID        int
-	Key           string
-	NodeType      string
-	EnableVless   bool
-	VlessFlow     string
-	SpeedLimit    float64
-	DeviceLimit   int
-	LocalRuleList []api.DetectRule
-	resp          atomic.Value
-	eTags         map[string]string
-	AliveMap      *AliveMap
+	client             *resty.Client
+	APIHost            string
+	NodeID             int
+	Key                string
+	NodeType           string
+	EnableVless        bool
+	VlessFlow          string
+	SpeedLimit         float64
+	DeviceLimit        int
+	LocalRuleList      []api.DetectRule
+	DisableGetRule     bool
+	LocalREALITYTarget bool
+	rules              atomic.Pointer[[]api.DetectRule]
+	eTags              map[string]string
+	AliveMap           *AliveMap
 }
 
 // New create an api instance
 func New(apiConfig *api.Config) *APIClient {
 	client := resty.New()
-	client.SetRetryCount(3)
+	// Resty uses capped exponential backoff with jitter. Retry reads only.
+	// Reports are retried by the controller with the original batch ID.
+	client.SetRetryCount(2).SetRetryWaitTime(300 * time.Millisecond).SetRetryMaxWaitTime(3 * time.Second)
+	client.AddRetryCondition(func(r *resty.Response, err error) bool {
+		return r != nil && r.Request != nil && r.Request.Method == "GET" &&
+			(err != nil || r.StatusCode() == 429 || r.StatusCode() >= 500)
+	})
 	if apiConfig.Timeout > 0 {
 		client.SetTimeout(time.Duration(apiConfig.Timeout) * time.Second)
 	} else {
 		client.SetTimeout(5 * time.Second)
 	}
-	client.OnError(func(req *resty.Request, err error) {
-		if v, ok := err.(*resty.ResponseError); ok {
-			// v.Response contains the last response from the server
-			// v.Err contains the original error
-			log.Print(v.Err)
-		}
-	})
+	// Resty's retry logs can include the authentication token in the URL.
+	client.SetLogger(quietLogger{})
 	client.SetBaseURL(apiConfig.APIHost)
 
 	// Create Key for each requests
@@ -107,6 +112,9 @@ func readLocalRuleList(path string) (LocalRuleList []api.DetectRule) {
 
 		// read line by line
 		for fileScanner.Scan() {
+			if strings.TrimSpace(fileScanner.Text()) == "" {
+				continue
+			}
 			LocalRuleList = append(LocalRuleList, api.DetectRule{
 				ID:      -1,
 				Pattern: regexp.MustCompile(fileScanner.Text()),
@@ -132,22 +140,35 @@ func (c *APIClient) Debug() {
 	c.client.SetDebug(true)
 }
 
-func (c *APIClient) assembleURL(path string) string {
-	return c.APIHost + path
+type quietLogger struct{}
+
+func (quietLogger) Errorf(string, ...interface{}) {}
+func (quietLogger) Warnf(string, ...interface{})  {}
+func (quietLogger) Debugf(string, ...interface{}) {}
+
+func transportError(err error) error {
+	var e *url.Error
+	if errors.As(err, &e) {
+		return e.Err
+	}
+	return err
 }
+
+// A 304 is safe only after both the node and user updates were applied.
+func (c *APIClient) InvalidateSnapshot() { clear(c.eTags) }
 
 func (c *APIClient) parseResponse(res *resty.Response, path string, err error) (*simplejson.Json, error) {
 	if err != nil {
-		return nil, fmt.Errorf("request %s failed: %v", c.assembleURL(path), err)
+		return nil, fmt.Errorf("request %s failed: %w", path, transportError(err))
 	}
 
 	if res.StatusCode() > 399 {
-		return nil, fmt.Errorf("request %s failed: %s, %v", c.assembleURL(path), res.String(), err)
+		return nil, fmt.Errorf("request %s failed (HTTP %d)", path, res.StatusCode())
 	}
 
 	rtn, err := simplejson.NewJson(res.Body())
 	if err != nil {
-		return nil, fmt.Errorf("ret %s invalid", res.String())
+		return nil, fmt.Errorf("invalid JSON from %s", path)
 	}
 
 	return rtn, nil
@@ -164,26 +185,16 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 		Get(path)
 
 	// Etag identifier for a specific version of a resource. StatusCode = 304 means no changed
-	if res.StatusCode() == 304 {
+	if err == nil && res.StatusCode() == 304 {
 		return nil, errors.New(api.NodeNotModified)
 	}
-	// update etag
-	if res.Header().Get("Etag") != "" && res.Header().Get("Etag") != c.eTags["node"] {
-		c.eTags["node"] = res.Header().Get("Etag")
-	}
-
 	nodeInfoResp, err := c.parseResponse(res, path, err)
 	if err != nil {
 		return nil, err
 	}
-	b, _ := nodeInfoResp.Encode()
-	json.Unmarshal(b, server)
-
-	if server.ServerPort == 0 {
-		return nil, errors.New("server port must > 0")
+	if err := decodeNode(nodeInfoResp, server); err != nil {
+		return nil, err
 	}
-
-	c.resp.Store(server)
 
 	switch c.NodeType {
 	case "V2ray", "Vmess", "Vless":
@@ -197,15 +208,29 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("parse node info failed: %s, \nError: %v", res.String(), err)
+		return nil, fmt.Errorf("parse node info failed: %w", err)
 	}
 
+	// Compile once per accepted response. A 304 reuses the published list.
+	if !c.DisableGetRule {
+		rules, err := c.compileRules(server.Routes)
+		if err != nil {
+			if c.rules.Load() == nil {
+				return nil, err
+			}
+			// Keep the last valid rules while other node/user updates continue.
+			log.Warnf("Node %d: keeping previous rules: %v", c.NodeID, err)
+		} else {
+			c.rules.Store(&rules)
+		}
+	}
+	c.eTags["node"] = res.Header().Get("Etag")
 	return nodeInfo, nil
 }
 
 // GetUserList will pull user form panel
 func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
-	var users []*user
+	var payload struct{ Users []user }
 	path := "/api/v1/server/UniProxy/user"
 
 	switch c.NodeType {
@@ -223,27 +248,27 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 	_, _ = c.GetUserAlive()
 
 	// Etag identifier for a specific version of a resource. StatusCode = 304 means no changed
-	if res.StatusCode() == 304 {
+	if err == nil && res.StatusCode() == 304 {
 		return nil, errors.New(api.UserNotModified)
 	}
-	// update etag
-	if res.Header().Get("Etag") != "" && res.Header().Get("Etag") != c.eTags["users"] {
-		c.eTags["users"] = res.Header().Get("Etag")
-	}
-
-	usersResp, err := c.parseResponse(res, path, err)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("request %s failed: %w", path, transportError(err))
 	}
-	b, _ := usersResp.Get("users").Encode()
-	json.Unmarshal(b, &users)
-	if len(users) == 0 {
-		return nil, errors.New("users is null")
+	if res.StatusCode() != 200 {
+		return nil, fmt.Errorf("request %s failed (HTTP %d)", path, res.StatusCode())
 	}
+	// Decode the whole snapshot once. Only an explicit empty array removes all users.
+	if json.Unmarshal(res.Body(), &payload) != nil || payload.Users == nil {
+		return nil, errors.New("invalid users list")
+	}
+	users := payload.Users
 
 	var deviceLimit int = 0
-	var userList []api.UserInfo
+	userList := make([]api.UserInfo, 0, len(users))
 	for _, user := range users {
+		if user.Id <= 0 || user.Uuid == "" || user.SpeedLimit < 0 {
+			return nil, errors.New("invalid user entry")
+		}
 		u := api.UserInfo{
 			UID:  user.Id,
 			UUID: user.Uuid,
@@ -270,6 +295,7 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 		userList = append(userList, u)
 	}
 
+	c.eTags["users"] = res.Header().Get("Etag")
 	return &userList, nil
 }
 
@@ -279,59 +305,49 @@ func (c *APIClient) GetUserAlive() (map[int]int, error) {
 	r, err := c.client.R().
 		ForceContentType("application/json").
 		Get(path)
-	if err != nil || r.StatusCode() > 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return nil, nil
-	}
-
-	if r != nil {
-		defer r.RawResponse.Body.Close()
-	} else {
-		return nil, fmt.Errorf("received nil response")
-	}
-	c.AliveMap = &AliveMap{}
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		return nil, fmt.Errorf("unmarshal user alive list error: %s", err)
-	}
-
-	return c.AliveMap.Alive, nil
-}
-
-// ReportUserTraffic reports the user traffic
-func (c *APIClient) ReportUserTraffic(userTraffic *[]api.UserTraffic) error {
-	path := "/api/v1/server/UniProxy/push"
-
-	// json structure: {uid1: [u, d], uid2: [u, d], uid1: [u, d], uid3: [u, d]}
-	data := make(map[int][]int64, len(*userTraffic))
-	for _, traffic := range *userTraffic {
-		data[traffic.UID] = []int64{traffic.Upload, traffic.Download}
-	}
-
-	res, err := c.client.R().SetBody(data).ForceContentType("application/json").Post(path)
-	_, err = c.parseResponse(res, path, err)
 	if err != nil {
-		return err
+		return nil, transportError(err)
 	}
-
-	return nil
+	var snapshot AliveMap
+	if r.StatusCode() != 200 || json.Unmarshal(r.Body(), &snapshot) != nil || snapshot.Alive == nil {
+		return nil, errors.New("invalid alive list")
+	}
+	c.AliveMap = &snapshot
+	return snapshot.Alive, nil
 }
 
-// GetNodeRule implements the API interface
-func (c *APIClient) GetNodeRule() (*[]api.DetectRule, error) {
-	routes := c.resp.Load().(*serverConfig).Routes
-
-	ruleList := c.LocalRuleList
-
-	for i := range routes {
-		if routes[i].Action == "block" {
-			ruleList = append(ruleList, api.DetectRule{
-				ID:      i,
-				Pattern: regexp.MustCompile(strings.Join(routes[i].Match, "|")),
-			})
+func (c *APIClient) compileRules(routes []route) ([]api.DetectRule, error) {
+	rules := make([]api.DetectRule, len(c.LocalRuleList), len(c.LocalRuleList)+len(routes))
+	copy(rules, c.LocalRuleList)
+	for i, route := range routes {
+		if route.Action != "block" {
+			continue
 		}
+		if len(route.Match) == 0 {
+			continue
+		}
+		for _, pattern := range route.Match {
+			if strings.TrimSpace(pattern) == "" {
+				return nil, fmt.Errorf("empty pattern in block rule %d", route.Id)
+			}
+		}
+		pattern, err := regexp.Compile(strings.Join(route.Match, "|"))
+		if err != nil {
+			return nil, fmt.Errorf("invalid block rule %d: %w", i, err)
+		}
+		// Use the real database ID, never the position in the response.
+		rules = append(rules, api.DetectRule{ID: route.Id, Pattern: pattern})
 	}
+	return rules, nil
+}
 
-	return &ruleList, nil
+// GetNodeRule returns the immutable local and panel rules for this node.
+func (c *APIClient) GetNodeRule() (*[]api.DetectRule, error) {
+	rules := c.rules.Load()
+	if rules == nil {
+		return nil, errors.New("node rules not loaded")
+	}
+	return rules, nil
 }
 
 // ReportNodeStatus implements the API interface
@@ -347,20 +363,7 @@ func (c *APIClient) ReportNodeOnlineUsers(onlineUserList *[]api.OnlineUser) erro
 		data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
 	}
 
-	path := "/api/v1/server/UniProxy/alive"
-	res, err := c.client.R().SetBody(data).ForceContentType("application/json").Post(path)
-	_, err = c.parseResponse(res, path, err)
-	// 面板无对应接口时先不报错
-	if err != nil {
-		return nil
-	}
-
-	return nil
-}
-
-// ReportIllegal implements the API interface
-func (c *APIClient) ReportIllegal(detectResultList *[]api.DetectResult) error {
-	return nil
+	return c.postReport("alive", rand.Text(), data)
 }
 
 // parseTrojanNodeResponse parse the response for the given nodeInfo format
@@ -450,15 +453,19 @@ func (c *APIClient) parseV2rayNodeResponse(s *serverConfig) (*api.NodeInfo, erro
 		enableTLS     bool
 		enableREALITY bool
 		dest          string
+		xver          uint64
 	)
-	if s.TlsSettings.Dest != "" {
-		dest = s.TlsSettings.Dest
-	} else {
-		dest = s.TlsSettings.Sni
+	if s.Tls == 2 && !c.LocalREALITYTarget {
+		var err error
+		t := s.TlsSettings
+		dest, xver, err = realityTarget(t.Dest, t.Sni, t.ServerPort, t.Xver)
+		if err != nil {
+			return nil, err
+		}
 	}
 	realityconfig := api.REALITYConfig{
-		Dest:             dest + ":" + s.TlsSettings.ServerPort,
-		ProxyProtocolVer: s.TlsSettings.Xver,
+		Dest:             dest,
+		ProxyProtocolVer: xver,
 		ServerNames:      []string{s.TlsSettings.Sni},
 		PrivateKey:       s.TlsSettings.PrivateKey,
 		ShortIds:         []string{s.TlsSettings.ShortId},

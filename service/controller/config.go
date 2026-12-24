@@ -18,6 +18,8 @@ type Config struct {
 	EnableProxyProtocol       bool                             `mapstructure:"EnableProxyProtocol"`
 	EnableFallback            bool                             `mapstructure:"EnableFallback"`
 	DisableIVCheck            bool                             `mapstructure:"DisableIVCheck"` // No effect: Xray-core removed the Shadowsocks IV check
+	SniffingRouteOnly         bool                             `mapstructure:"SniffingRouteOnly"`
+	EnableSplice              bool                             `mapstructure:"EnableSplice"`
 	DisableSniffing           bool                             `mapstructure:"DisableSniffing"`
 	AutoSpeedLimitConfig      *AutoSpeedLimitConfig            `mapstructure:"AutoSpeedLimitConfig"`
 	GlobalDeviceLimitConfig   *limiter.GlobalDeviceLimitConfig `mapstructure:"GlobalDeviceLimitConfig"`
